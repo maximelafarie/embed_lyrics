@@ -1,0 +1,143 @@
+#!/usr/bin/env zsh
+# embed_lyrics.sh
+# Embed .lrc lyrics files into their associated audio files (losslessly).
+# Supports: flac, mp3, m4a, ogg, opus, wav, aiff
+# Usage: embed_lyrics.sh [directory]   (defaults to current directory)
+
+set -euo pipefail
+
+# ── Colour helpers ────────────────────────────────────────────────────────────
+RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'; NC='\033[0m'
+info()    { print -P "%F{cyan}[INFO]%f  $*" }
+success() { print -P "%F{green}[OK]%f    $*" }
+warn()    { print -P "%F{yellow}[WARN]%f  $*" }
+error()   { print -P "%F{red}[ERROR]%f $*" }
+
+# ── Dependency check ──────────────────────────────────────────────────────────
+check_deps() {
+    local missing=()
+    for cmd in ffmpeg metaflac; do
+        if ! command -v "$cmd" &>/dev/null; then
+            missing+=("$cmd")
+        fi
+    done
+    if (( ${#missing} )); then
+        error "Missing dependencies: ${missing[*]}"
+        info  "Install with: brew install ffmpeg flac"
+        exit 1
+    fi
+}
+
+# ── Embed lyrics into a FLAC file using metaflac (lossless, no re-encode) ─────
+embed_flac() {
+    local audio="$1" lrc="$2"
+    local lyrics
+    lyrics=$(<"$lrc")
+
+    # Remove existing LYRICS tag to avoid duplicates
+    metaflac --remove-tag=LYRICS "$audio" 2>/dev/null || true
+    metaflac --set-tag="LYRICS=${lyrics}" "$audio"
+}
+
+# ── Embed lyrics into other formats via ffmpeg ────────────────────────────────
+embed_ffmpeg() {
+    local audio="$1" lrc="$2" ext="$3"
+    local tmp="${audio}.tmp.${ext}"
+    local lyrics
+    lyrics=$(<"$lrc")
+
+    # -c copy  → no re-encoding, just copy streams
+    # -map_metadata 0 → keep all existing tags
+    # -metadata lyrics=… → add/overwrite LYRICS tag
+    if ffmpeg -loglevel error -i "$audio" \
+        -c copy \
+        -map_metadata 0 \
+        -metadata "lyrics=${lyrics}" \
+        "$tmp"; then
+        mv "$tmp" "$audio"
+    else
+        rm -f "$tmp"
+        return 1
+    fi
+}
+
+# ── Process one audio file ────────────────────────────────────────────────────
+process_file() {
+    local audio="$1"
+    local base="${audio:r}"   # strip extension
+    local lrc="${base}.lrc"
+    local ext="${audio:e:l}"  # lowercase extension
+
+    [[ -f "$lrc" ]] || return 0   # no matching .lrc → skip silently
+
+    info "Embedding: $(basename "$lrc") → $(basename "$audio")"
+
+    local ok=1
+    case "$ext" in
+        flac)
+            embed_flac "$audio" "$lrc" || ok=0
+            ;;
+        mp3|m4a|ogg|opus|wav|aiff|aif)
+            embed_ffmpeg "$audio" "$lrc" "$ext" || ok=0
+            ;;
+        *)
+            warn "Unsupported format: $ext — skipping"
+            return 0
+            ;;
+    esac
+
+    if (( ok )); then
+        success "Done → $(basename "$audio")"
+        rm "$lrc"
+        (( EMBEDDED++ )) || true
+    else
+        error "Failed → $(basename "$audio")  (keeping .lrc)"
+        (( FAILED++ )) || true
+    fi
+}
+
+# ── Main ──────────────────────────────────────────────────────────────────────
+main() {
+    check_deps
+
+    local search_dir="${1:-.}"
+    if [[ ! -d "$search_dir" ]]; then
+        error "Directory not found: $search_dir"
+        exit 1
+    fi
+    search_dir="${search_dir:A}"   # resolve to absolute path
+
+    info "Scanning: $search_dir"
+
+    typeset -g EMBEDDED=0 FAILED=0
+
+    # Find all audio files recursively
+    local audio_extensions=(flac mp3 m4a ogg opus wav aiff aif)
+    local pattern="*.(${(j:|:)audio_extensions})"
+
+    local files=()
+    while IFS= read -r -d '' f; do
+        files+=("$f")
+    done < <(find "$search_dir" -type f \( \
+        -iname "*.flac" -o -iname "*.mp3" -o -iname "*.m4a" -o \
+        -iname "*.ogg"  -o -iname "*.opus" -o -iname "*.wav" -o \
+        -iname "*.aiff" -o -iname "*.aif" \
+    \) -print0 | sort -z)
+
+    if (( ${#files} == 0 )); then
+        warn "No audio files found in $search_dir"
+        exit 0
+    fi
+
+    for f in "${files[@]}"; do
+        process_file "$f"
+    done
+
+    echo
+    info "────────────────────────────────"
+    success "Embedded : $EMBEDDED file(s)"
+    (( FAILED ))  && error "Failed   : $FAILED file(s)" || true
+    info "────────────────────────────────"
+}
+
+main "$@"
